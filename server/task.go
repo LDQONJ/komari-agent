@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/protocol/transport"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 	"github.com/komari-monitor/komari-agent/ws"
 	ping "github.com/prometheus-community/pro-bing"
@@ -227,6 +227,23 @@ func tcpPing(target string, timeout time.Duration) (int64, error) {
 	return time.Since(start).Milliseconds(), nil
 }
 
+var httpPingTransport = &http.Transport{
+	DisableKeepAlives: true,
+	DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// 在 Dial 之前解析 IP，排除 DNS 时间
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ip, err := resolveIP(host)
+		if err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, net.JoinHostPort(ip, port))
+	},
+}
+
 func httpPing(target string, timeout time.Duration) (int64, error) {
 	// Handle raw IPv6 address for URL
 	if strings.Contains(target, ":") && !strings.Contains(target, "[") {
@@ -262,26 +279,9 @@ func httpPing(target string, timeout time.Duration) (int64, error) {
 		}
 	}
 
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 在 Dial 之前解析 IP，排除 DNS 时间
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ip, err := resolveIP(host)
-			if err != nil {
-				return nil, err
-			}
-			return net.DialTimeout(network, net.JoinHostPort(ip, port), timeout)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
 	client := &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: httpPingTransport,
 	}
 	start := time.Now()
 	resp, err := client.Get(target)
@@ -421,14 +421,5 @@ func postV2RPC(payload interface{}) error {
 }
 
 func gzipBytes(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(data); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return transport.GzipBytes(data)
 }
